@@ -1,0 +1,7 @@
+*.o
+*.so
+*.a
+llama-cli
+test_fastrpc_fixed
+.DS_Store
+*.swp

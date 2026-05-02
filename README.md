@@ -1,0 +1,138 @@
+# Q6A Hexagon v68 + llama.cpp — Complete Guide
+
+This repo documents how to get llama.cpp running with the **Qualcomm Hexagon CDSP v68** (NPU/DSP) backend on a **Radxa Dragon Q6A** board (SA8775P).
+
+## Overview
+
+The Q6A has a Qualcomm QCS6490 SoC with a Hexagon CDSP v68 that can accelerate matrix operations in llama.cpp via FastRPC. The key insight from weeks of debugging: **let libcdsprpc handle `FASTRPC_IOCTL_INIT_CREATE` internally** — do NOT attempt it manually. Use the system's `libcdsprpc.so`, not the SDK's cross-compiled version.
+
+## Prerequisites
+
+### Build Machine (x86_64)
+- Ubuntu 24.04 (or similar with cross-compilation packages)
+- Packages:
+  ```bash
+  sudo apt install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu ninja-build cmake
+  sudo apt install libc6-arm64-cross libc6-dev-arm64-cross
+  ```
+- Qualcomm Hexagon SDK 5.5.6.0 (with Tools 8.7.06) at `/local/mnt/workspace/Qualcomm/Hexagon_SDK/5.5.6.0/`
+  - Must include `hexagon-clang` at `tools/HEXAGON_Tools/8.7.06/Tools/bin/`
+  - Must include `qaic` IDL compiler at `tools/qaic/bin/qaic`
+  - Must include `incs/` with SDK headers
+  - Must include `ipc/fastrpc/` with libcdsprpc and rpcmem headers
+
+### Target Machine (Q6A — aarch64)
+- Radxa Dragon Q6A (SA8775P) running Ubuntu 24.04
+- `fastrpc` package installed: `sudo apt install fastrpc fastrpc-test`
+- User `radxa` in `render` group (for `/dev/fastrpc-cdsp-secure` access)
+- CDSP firmware running: `cat /sys/class/remoteproc/remoteproc1/state` → `running`
+
+## Quick Start
+
+### 1. Build llama.cpp with Hexagon backend
+
+```bash
+cd ~/llama.cpp
+bash scripts/build-hexagon.sh
+```
+
+This cross-compiles llama.cpp for aarch64 with `-DGGML_HEXAGON=ON`. Output goes to `build-hexagon/bin/`.
+
+### 2. Deploy to Q6A
+
+```bash
+# Deploy ARM64 binaries
+scp build-hexagon/bin/llama-cli radxa@192.168.1.11:~/llama/bin/
+scp build-hexagon/bin/libggml*.so* radxa@192.168.1.11:~/llama/bin/
+scp build-hexagon/bin/libllama.so* radxa@192.168.1.11:~/llama/bin/
+
+# Deploy DSP skel
+scp build-hexagon/ggml/src/ggml-hexagon/libggml-htp-v68.so radxa@192.168.1.11:/tmp/
+ssh radxa@192.168.1.11 "sudo cp /tmp/libggml-htp-v68.so /usr/lib/dsp/cdsp/"
+```
+
+### 3. Run inference test
+
+```bash
+ssh radxa@192.168.1.11
+cd ~/llama/bin
+GGML_HEXAGON=1 LD_LIBRARY_PATH=. ./llama-cli \
+    -m ~/models/llama-3.2-1b-q4km.gguf \
+    -n 32 -p "Hello, what is your name?" -ngl 0
+```
+
+Expected output:
+```
+ggml-hex: Loading driver libcdsprpc.so
+ggml-hex: Hexagon Arch version v68
+ggml-hex: new session: HTP0 : session-id 0 domain-id 3 ...
+[ Prompt: 32.8 t/s | Generation: 4.5 t/s ]
+```
+
+## Build Script Details
+
+The `scripts/build-hexagon.sh` script:
+
+1. **CMake configure** with:
+   - `-DCMAKE_BUILD_TYPE=Release`
+   - `-DBUILD_SHARED_LIBS=ON` (required for HTP plugin .so)
+   - `-DCMAKE_INSTALL_RPATH='$ORIGIN'` (libraries alongside binary)
+   - `-DGGML_HEXAGON=ON`
+   - `-DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF`
+   - `-DMAX_DOMAIN_NAMELEN=64` on both C and CXX flags
+
+2. **Do NOT set `CMAKE_SYSROOT`** — the cross-compiler's own linker scripts conflict with `--sysroot` on Ubuntu's `gcc-aarch64-linux-gnu` packages.
+
+3. **Do NOT set explicit OpenSSL paths** — they're unnecessary when `LLAMA_BUILD_SERVER=OFF`.
+
+## Critical Lessons Learned
+
+### Root Cause of `remote_handle64_open` Error 0xe
+
+The error occurs because **the SDK's cross-compiled `libcdsprpc.so` does NOT handle `FASTRPC_IOCTL_INIT_CREATE` internally** for unsigned PDs. The Q6A system `/usr/lib/libcdsprpc.so.1` does. The fix is always compile and link natively on the Q6A (or link against the system library).
+
+### Do NOT Call INIT_CREATE Manually
+
+Attempting `FASTRPC_IOCTL_INIT_CREATE` via ioctl on `/dev/fastrpc-cdsp-secure` always returns EINVAL because the kernel expects the struct to be set up by libcdsprpc's internal state machine. The correct approach:
+
+```c
+/* ONLY these two calls are needed — libcdsprpc handles INIT_CREATE */
+remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, ...);
+remote_handle64_open(uri, &handle);
+```
+
+### Verified Q6A Constants
+
+| Item | Value |
+|------|-------|
+| CDSP device node | `/dev/fastrpc-cdsp-secure` |
+| Shell path | `/usr/lib/dsp/cdsp/fastrpc_shell_unsigned_3` |
+| Domain ID | `CDSP_DOMAIN_ID` = 3 |
+| Unsigned module flag | `FASTRPC_MODE_UNSIGNED_MODULE` = `(1 << 3)` = 0x8 |
+| DSP .so path | `/usr/lib/dsp/cdsp/` |
+| System libcdsprpc | `/usr/lib/libcdsprpc.so.1` (symlink at `/usr/lib/libcdsprpc.so` already exists) |
+| Kernel header | `/usr/src/linux-headers-6.18.2-3-qcom/include/uapi/misc/fastrpc.h` |
+
+### dspqueue Symbols
+
+All required `dspqueue_*` symbols are present in the SA8775P system `libcdsprpc.so.1`:
+`dspqueue_create`, `dspqueue_close`, `dspqueue_export`, `dspqueue_write`, `dspqueue_read`, etc.
+
+### Known Issues / Future Work
+
+- **Minimal stub library** (`htp_minimal_impl.c`) still fails to load on the DSP with error `0x80000442` (likely missing initialization that the full library does in its `main.c`). The full `libggml-htp-v68.so` (generated by the cmake build from `ggml-hexagon/main.c`) works correctly.
+- **4.5 tok/s generation speed** is CPU-bound with partial DSP offload. More aggressive offloading of matrix ops to the NPU could improve this.
+- **DSP library is rebuilt every time** the cmake build runs. You don't need to touch it unless you modify the Hexagon backend C code.
+- The `htp_iface.idl` declares `dst` as `in sequence<uint8>` (input-only) but it's actually an output. Fix upstream to `rout` for correctness.
+
+## Files in This Repo
+
+| File | Purpose |
+|------|---------|
+| `src/test_fastrpc_fixed.c` | Corrected test harness with proper init sequence |
+| `src/htp_minimal_impl.c` | Minimal DSP stub (for experimentation) |
+| `scripts/build-hexagon.sh` | Cross-compile script for llama.cpp with GGML_HEXAGON=ON |
+| `scripts/deploy-to-q6a.sh` | Deploy built binaries + DSP .so to Q6A |
+| `scripts/test-on-q6a.sh` | Run full inference test on Q6A |
+| `references/fastrpc.h` | Q6A kernel header (ioctl struct definitions) |
+| `AGENTS.md` | Context for AI coding agents working with this codebase |
