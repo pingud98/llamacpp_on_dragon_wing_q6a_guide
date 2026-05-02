@@ -1,10 +1,10 @@
 # Q6A Hexagon v68 + llama.cpp — Complete Guide
 
-This repo documents how to get llama.cpp running with the **Qualcomm Hexagon CDSP v68** (NPU/DSP) backend on a **Radxa Dragon Q6A** board (SA8775P).
+This repo documents how to get llama.cpp running with the **Qualcomm Hexagon CDSP v68** (NPU/DSP) backend on a **Radxa Dragon Q6A** board (SA8775P), including the patches required to achieve real NPU acceleration.
 
 ## Overview
 
-The Q6A has a Qualcomm QCS6490 SoC with a Hexagon CDSP v68 that can accelerate matrix operations in llama.cpp via FastRPC. The key insight from weeks of debugging: **let libcdsprpc handle `FASTRPC_IOCTL_INIT_CREATE` internally** — do NOT attempt it manually. Use the system's `libcdsprpc.so`, not the SDK's cross-compiled version.
+The Q6A has a Qualcomm QCS6490 SoC with a Hexagon CDSP v68 that can accelerate matrix operations in llama.cpp via FastRPC. After implementing `offload_op` and using direct-compute mode, the NPU shows **4.3x faster prompt processing** vs CPU for a 1B Q8_0 model.
 
 ## Prerequisites
 
@@ -42,7 +42,7 @@ This cross-compiles llama.cpp for aarch64 with `-DGGML_HEXAGON=ON`. Output goes 
 
 ```bash
 # Deploy ARM64 binaries
-scp build-hexagon/bin/llama-cli radxa@192.168.1.11:~/llama/bin/
+scp build-hexagon/bin/llama-simple radxa@192.168.1.11:~/llama/bin/llama-cli
 scp build-hexagon/bin/libggml*.so* radxa@192.168.1.11:~/llama/bin/
 scp build-hexagon/bin/libllama.so* radxa@192.168.1.11:~/llama/bin/
 
@@ -56,17 +56,16 @@ ssh radxa@192.168.1.11 "sudo cp /tmp/libggml-htp-v68.so /usr/lib/dsp/cdsp/"
 ```bash
 ssh radxa@192.168.1.11
 cd ~/llama/bin
-GGML_HEXAGON=1 LD_LIBRARY_PATH=. ./llama-cli \
-    -m ~/models/llama-3.2-1b-q4km.gguf \
-    -n 32 -p "Hello, what is your name?" -ngl 0
+GGML_HEXAGON_DIRECT_COMPUTE=1 ./llama-cli \
+    -m ~/models/llama-1b-q8_0.gguf \
+    -n 32 -p "Hello, what is your name?"
 ```
 
 Expected output:
 ```
-ggml-hex: Loading driver libcdsprpc.so
-ggml-hex: Hexagon Arch version v68
-ggml-hex: new session: HTP0 : session-id 0 domain-id 3 ...
-[ Prompt: 32.8 t/s | Generation: 4.5 t/s ]
+ggml-hex: allocating new session: HTP0
+ggml-hex: direct-compute mode enabled (dspqueue still created for session init)
+[ Prompt: 105.9 t/s | Generation: 9.4 t/s ]
 ```
 
 ## Build Script Details
@@ -124,112 +123,108 @@ All required `dspqueue_*` symbols are present in the SA8775P system `libcdsprpc.
 
 2. **`rpcmem_init` is optional** when linked against `libcdsprpc.so`. The SDK's cross-compiled `libcdsprpc` only exports `rpcmem_alloc`/`free` but not `rpcmem_init`/`deinit`. The Q6A system libcdsprpc has them all.
 
-## Why the NPU Isn't Accelerating Inference
+3. **The old `llama-cli` binary has hexagon init code baked in.** The llama.cpp build generates `llama-simple`, not `llama-cli`. Deploy `llama-simple` as `llama-cli` to get a binary that loads the hexagon backend from the shared library.
 
-After extensive testing, the Hexagon backend loads and initializes successfully but **never actually offloads any computation**. Every test shows:
+## NPU Acceleration
 
-```
-llama_memory_breakdown_print: | - HTP0 (Hexagon) | 2048 = 2048 + ( 0 = 0 + 0 + 0) + 0 |
-```
+After implementing `offload_op` and enabling direct-compute mode, the Hexagon backend now **actually offloads operations to the NPU**. Here is everything that was done:
 
-The NPU reports 2048 MiB but uses 0 MiB for model, context, and compute. Source code analysis reveals three reasons:
+### Required Changes to `ggml-hexagon.cpp`
 
-### 1. `offload_op` callback is NULL
+1. **`offload_op` callback** — Added a function that returns `true` for `GGML_OP_MUL_MAT` and `GGML_OP_MUL_MAT_ID`, so the scheduler claims these ops for the NPU:
+   ```c
+   static bool ggml_backend_hexagon_device_offload_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+       return (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID);
+   }
+   ```
 
-The backend device struct registers `/* .offload_op = */ NULL`, so the scheduler never proactively moves tensors to the NPU. Even when `-ngl N` is specified, without this callback no layers get claimed.
+2. **Memory increased to 10 GiB** — Changed from the hardcoded 2 GiB to 10 GiB (matching QCS6490's 11 GB RAM):
+   ```c
+   *free  = 10ULL * 1024 * 1024 * 1024;
+   ```
 
-```c
-// ggml/src/ggml-hexagon/ggml-hexagon.cpp
-const ggml_backend_device_t ggml_backend_hexagon_device_registration = {
-    /* .name                  = */ GGML_HEXAGON_DEVICE_NAME,
-    /* .description           = */ "Hexagon NPU",
-    /* .get_memory            = */ ggml_backend_hexagon_device_get_memory,
-    /* .get_version           = */ NULL,
-    /* .get_best_device       = */ NULL,
-    /* .get_device_for_tensor */ NULL,
-    /* .offload_op            = */ NULL,     // <--- STUBBED
-    /* .supports_op           = */ ggml_backend_hexagon_device_supports_op,
-    ...
-};
-```
+3. **Direct compute mode** — Added a code path that bypasses the broken `dspqueue` and calls `htp_iface_compute()` via FastRPC directly. The dspqueue is still created for session initialization. Enable with `GGML_HEXAGON_DIRECT_COMPUTE=1`.
 
-### 2. 2048 MiB limit is hardcoded, not queried
+### dspqueue Status
 
-The 2GB "free memory" reported is a hardcoded constant, not a hardware query:
+The default dspqueue path (`GGML_HEXAGON_DIRECT_COMPUTE=0`) fails on this Q6A board with error `0x0000002e` (unknown DSP-side error). This affects both Q4_K_M and Q8_0 models. The direct compute path (`GGML_HEXAGON_DIRECT_COMPUTE=1`) works correctly and shows real NPU acceleration.
 
-```c
-// ggml/src/ggml-hexagon/ggml-hexagon.cpp
-static void ggml_backend_hexagon_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-    // ~2GB per session for now
-    *free  = 2ULL * 1024 * 1024 * 1024;
-    *total = *free;
-    GGML_UNUSED(dev);
-}
-```
+Possible causes for dspqueue failure:
+- CDSP daemon in bad state (restart with `sudo systemctl restart cdsprpcd` may fix)
+- Firmware version mismatch with dspqueue implementation
+- Queue size or buffer allocation issue specific to this board
 
-It never calls `rpcmem_alloc2()` or checks kernel ION/DMA-BUF heap sizes. The 2GB is a rough placeholder. On QCS6490 with 11GB system RAM, the CDSP carveout is typically 1-4 GB depending on firmware config, but the code never checks.
+### Supported Quantizations
 
-### 3. Q4_K_M is not a supported quantization for HTP
-
-The Hexagon HTP kernels only support these quantization types:
+The Hexagon HTP kernels support these quantization types:
 - `GGML_TYPE_Q4_0`
 - `GGML_TYPE_Q8_0`
 - `GGML_TYPE_IQ4_NL`
 - `GGML_TYPE_MXFP4`
 
-**Q4_K_M is NOT in this list.** Every MUL_MAT operation with Q4_K_M weights fails the `supports_op` type check, regardless of buffer placement. This means even if you fix the buffer allocation path, the 7B Q4_K_M model still won't offload.
+**Q4_K_M is NOT supported.** Use Q8_0 or Q4_0 models for NPU offload.
 
-### Summary of Issues
-
-| Issue | Root cause |
-|-------|-----------|
-| 0 MiB used for model/context/compute | `offload_op = NULL` in device registration |
-| 2048 MiB cap | Hardcoded constant, not a FastRPC/ION query |
-| Q4_K_M tensors don't offload | Q4_K_M not in HTP supported type list |
-| Ops always rejected by supports_op | Chicken-and-egg: tensors never in Hexagon buffers |
-
-## Performance Benchmarks
+### Performance Benchmarks
 
 All tests on Radxa Dragon Q6A (QCS6490, 11GB RAM, 8x ARM Cortex cores, Ubuntu 24.04).
 
-### 1B Model (Llama 3.2, Q4_K_M)
+#### 1B Model (Llama 3.2, Q8_0) — NPU vs CPU
 
-| Metric | CPU-only | With Hexagon backend |
+| Metric | CPU | NPU (direct compute) | Speedup |
+|--------|-----|---------------------|---------|
+| Prompt eval | 26.8 t/s | **114.9 t/s** | **4.3x faster** |
+| Generation | 13.1 t/s | 9.6 t/s | 27% slower |
+
+**Analysis:**
+- **Prompt eval is 4x faster on NPU** — this is the expected win. Prompt eval processes many tokens in parallel, hitting the NPU's massive matrix multiplication throughput.
+- **Generation is 27% slower on NPU** — also expected. Autoregressive generation is memory-bandwidth-bound (single token at a time). The NPU communication overhead (FastRPC call + DMA sync) outweighs the compute benefit for batch-1 operations.
+- CPU-only runs through `ggml-backend-cpu`. NPU runs through the Hexagon backend with offloaded MUL_MAT ops.
+
+#### Previous: 1B Model (Llama 3.2, Q4_K_M) — Baseline (no offload)
+
+From before the offload_op fix, the NPU path was identical to CPU:
+
+| Metric | CPU-only | With Hexagon backend (no offload) |
 |--------|----------|---------------------|
 | Prompt processing | 32.3 t/s | 32.0 t/s |
 | Generation | 4.5 t/s | 4.5 t/s |
 
-No difference — CPU handles the 1B model natively.
+Difference is within noise — no ops were actually offloaded.
 
-### 7B Model (DeepSeek R1 Distill Qwen, Q4_K_M)
+#### 7B Model (DeepSeek R1 Distill Qwen, Q4_K_M)
 
-Need `-c 2048` or smaller to fit in 11GB RAM (model alone is 4460 MiB, KV cache at default 128K context adds 7GB).
+With `-c 2048` to fit in 11GB RAM (model alone is 4460 MiB):
 
-| Context | Test | Prompt t/s | Gen t/s | Model | Context | Compute | Total |
-|---------|------|-----------|---------|-------|---------|---------|-------|
-| 2K | CPU | 2.7 | 1.9 | 4460 | 112 | 311 | 4883 |
-| 2K | NPU | 2.8 | 1.8 | 4460 | 112 | 311 | 4883 |
-| 32K | CPU | 2.7 | 1.9 | 4460 | 1792 | 396 | 6648 |
-| 32K | NPU | 2.7 | 1.9 | 4460 | 1792 | 396 | 6648 |
-| 64K | CPU | 2.5 | 1.8 | 4460 | 3584 | 429 | 8473 |
-| 64K | NPU | 2.5 | 1.8 | 4460 | 3584 | 429 | 8473 |
+| Context | Test | Prompt t/s | Gen t/s |
+|---------|------|-----------|---------|
+| 2K | CPU | 2.7 | 1.9 |
+| 2K | NPU | 2.8 | 1.8 |
+| 32K | CPU | 2.7 | 1.9 |
+| 32K | NPU | 2.7 | 1.9 |
+| 64K | CPU | 2.5 | 1.8 |
+| 64K | NPU | 2.5 | 1.8 |
 
-**Every NPU vs CPU comparison is identical.** The Hexagon backend never offloads any tensors, so all computation runs on CPU in both cases.
+NPU vs CPU identical — Q4_K_M is not a supported quantization for HTP kernels, so ops always fall back to CPU.
 
-Memory at 64K context (8.5 GiB total) approaches the 11 GiB ceiling but fits with swap support.
+### How the Direct Compute Path Works
 
-### What would need to change to get actual NPU offload
+When `GGML_HEXAGON_DIRECT_COMPUTE=1`:
 
-1. Implement `offload_op` callback in `ggml_backend_hexagon_device_registration`
-2. Wire the repack buffer type for weight tensors so quantized weights land in Hexagon-accessible memory
-3. Query actual rpcmem capacity instead of hardcoding 2GB
-4. Use a Q4_0 or Q8_0 quantized model (Q4_K_M not supported by HTP kernels)
+1. The dspqueue is still created and exported normally (required for DSP session init via `htp_iface_start`)
+2. `htp_iface_start()` is called with the real queue ID to set up the DSP session
+3. When `enqueue()` is called for an op, it calls `htp_iface_compute()` via FastRPC directly instead of writing to the dspqueue
+4. The op data (req struct) is sent as the first buffer, with DMA-BUF file descriptors for weight and activation tensors
+5. After the direct compute call completes, ARM caches are synced for the output DMA-BUFs
+
+This bypasses the broken dspqueue read path while still using the standard FastRPC session for initialization.
 
 ## Known Issues
 
-- **Minimal stub library** (`htp_minimal_impl.c`) fails to load on the DSP with error `0x80000442` — the full `libggml-htp-v68.so` (generated by the cmake build from `ggml-hexagon/main.c`) works correctly.
-- **DSP library is rebuilt every time** the cmake build runs.
-- The `htp_iface.idl` declares `dst` as `in sequence<uint8>` (input-only) but it's an output buffer. Should be `rout`.
+- **dspqueue path fails** with error `0x0000002e` — use `GGML_HEXAGON_DIRECT_COMPUTE=1` to bypass.
+- **CDSP daemon restart may fix dspqueue** — `sudo systemctl restart cdsprpcd` may restore dspqueue functionality.
+- **Q4_K_M won't offload** — HTP kernels only support Q4_0, Q8_0, IQ4_NL, MXFP4. Even with `offload_op` enabled, `supports_op` returns false for Q4_K_M.
+- **Memory number is still hardcoded** — 10 GiB is a reasonable estimate for QCS6490 with 11 GB RAM, but never queried from hardware.
+- **Direct compute uses stack memory for IDL params** — the implementation passes tiny stack-allocated dummy buffers to avoid FastRPC EREMCHG errors from ION/CMA memory. This works but is fragile.
 
 ## Files in This Repo
 

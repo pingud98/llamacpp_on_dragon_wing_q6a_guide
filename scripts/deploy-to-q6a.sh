@@ -14,7 +14,11 @@ ssh "${Q6A}" "mkdir -p ~/${DEPLOY_DIR}"
 
 # Deploy ARM binaries
 echo "--- ARM binaries ---"
-for f in llama-cli libggml-hexagon.so libggml-hexagon.so.0 libggml-hexagon.so.0.9.11 \
+# Deploy llama-simple as llama-cli (old llama-cli has hexagon code baked in)
+if [ -f "${BUILD_DIR}/bin/llama-simple" ]; then
+    scp "${BUILD_DIR}/bin/llama-simple" "${Q6A}:~/${DEPLOY_DIR}/llama-cli"
+fi
+for f in libggml-hexagon.so libggml-hexagon.so.0 libggml-hexagon.so.0.9.11 \
          libggml-base.so libggml-base.so.0 libggml-base.so.0.9.11 \
          libggml-cpu.so libggml-cpu.so.0 libggml-cpu.so.0.9.11 \
          libggml.so libggml.so.0 libggml.so.0.9.11 \
