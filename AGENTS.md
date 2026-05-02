@@ -9,6 +9,14 @@ This repo documents how to get llama.cpp running with the Qualcomm Hexagon CDSP 
 3. **Do NOT set CMAKE_SYSROOT** in the cross-compile — it conflicts with Ubuntu's cross-compiler linker scripts.
 4. **Use rpcmem_alloc for DSP compute buffers** — stack arrays only work for tiny buffers (~4KB fragile slow path).
 
+## Why NPU Doesn't Actually Accelerate
+
+Source code analysis of `ggml-hexagon.cpp` revealed:
+- **`offload_op` callback is NULL** — scheduler never moves tensors to NPU
+- **2048 MiB limit is hardcoded** (`2ULL * 1024 * 1024 * 1024`), not a hardware query
+- **Q4_K_M not supported** — HTP kernels only support Q4_0, Q8_0, IQ4_NL, MXFP4
+- Performance identical CPU vs NPU in all benchmarks (1B and 7B models)
+
 ## Build Command
 
 ```bash
@@ -22,10 +30,14 @@ bash scripts/build-hexagon.sh
 Q6A=radxa@192.168.1.11 bash scripts/deploy-to-q6a.sh
 ```
 
-## Test Command
+## Test Commands
 
 ```bash
+# Quick 1B test
 bash scripts/test-on-q6a.sh
+
+# 7B benchmarks at various context sizes
+Q6A=radxa@192.168.1.11 bash scripts/test-7b.sh
 ```
 
 ## File Reference
@@ -34,12 +46,18 @@ bash scripts/test-on-q6a.sh
 - `src/htp_minimal_impl.c` — Minimal DSP stub (for testing, full library works instead)
 - `scripts/build-hexagon.sh` — llama.cpp cmake build for aarch64 + Hexagon
 - `scripts/deploy-to-q6a.sh` — Deploy to Q6A
-- `scripts/test-on-q6a.sh` — Run inference test on Q6A
+- `scripts/test-on-q6a.sh` — Quick 1B inference test
+- `scripts/test-7b.sh` — 7B model benchmarks
 - `references/fastrpc.h` — FastRPC ioctl definitions from Q6A kernel
-- `README.md` — Full guide with troubleshooting
+- `README.md` — Full guide with all findings
 
 ## Performance Baseline
 
-- Prompt processing: ~32 t/s (on 8 CPU cores)
-- Generation: ~4.5 t/s
-- Model: llama-3.2-1b-q4km.gguf (1B params, Q4_K_M)
+| Model | Config | Prompt t/s | Gen t/s |
+|-------|--------|-----------|---------|
+| 1B Q4_K_M | any | 32 | 4.5 |
+| 7B Q4_K_M | 2K ctx | 2.7 | 1.9 |
+| 7B Q4_K_M | 32K ctx | 2.7 | 1.9 |
+| 7B Q4_K_M | 64K ctx | 2.5 | 1.8 |
+
+NPU and CPU are identical in all configurations. The 7B model needs -c N to limit KV cache size (default 128K consumes 7GB+ for KV alone).
